@@ -1,0 +1,106 @@
+# =============================================================================
+# auto-release.yml — バージョンブランチ マージ時 タグ / Release 自動作成
+#
+# 【重要な考え方】
+#   本番リリースラインのタグは常に「A 系」で、連番で自動採番する。
+#   ブランチ名の系列文字（A / E / その他）や番号は採番に使わない。
+#   ＝ マージされたら「既存 v4A<n> タグの最大 + 1」を新しいタグにする。
+#
+#   例（マージ順にmainへ出た場合）:
+#     既存最大 v4A03 の状態で hotfix/v4A04 をマージ → v4A04
+#     続けて feature/v4E05 をマージ                → v4A05   ← EブランチでもタグはA
+#   ※ ブランチ名の番号（04, 05 等）は無視し、常に「現状の最大+1」で決まる。
+#
+# 動作:
+#   main 向けの PR が「マージされた」とき、
+#     1. head ブランチ名がバージョン形式 v4[A-Z][0-9]+ を含むか判定
+#          含まない（ci/**, feature/add-xxx 等） → 何もしない（無言スキップ）
+#     2. 含む場合、既存 v4A<n> タグの最大番号 + 1 を新バージョン名とする
+#          （番号は 2 桁ゼロ埋め。99 の次は 100 と桁が自然に伸びる = v4A100 対応）
+#     3. マージコミットに軽量タグを打ち、GitHub Release を作成
+#
+#   既に同名タグが存在する場合はスキップ（再実行・競合時の二重作成防止）。
+#
+#   ※ タグ・Release の形式は、過去に手作業で遡及作成した v4A00〜v4A42 と
+#     揃えてある（軽量タグ、Release 本文は移行版と同じ文面）。
+# =============================================================================
+
+name: バージョン自動リリース（マージトリガー）
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write   # タグ push と Release 作成に必要
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # PR が「マージされた」場合のみ実行（閉じただけは除外）
+    if: github.event.pull_request.merged == true
+    env:
+      HEAD_REF: ${{ github.head_ref }}
+      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: リリース対象か判定（ブランチ名にバージョン形式を含むか）
+        id: check
+        run: |
+          echo "マージ元ブランチ: $HEAD_REF"
+          # 接頭辞は問わず v4[A-Z][0-9]+ を含めばリリース対象
+          #   feature/v4A43, hotfix/v4E05 → 対象 / ci/x, feature/add-xxx → 対象外
+          if echo "$HEAD_REF" | grep -qE 'v4[A-Z][0-9]+'; then
+            echo "target=yes" >> "$GITHUB_OUTPUT"
+            echo "✅ リリース対象です（マージコミット: $MERGE_SHA）"
+          else
+            echo "target=no" >> "$GITHUB_OUTPUT"
+            echo "リリース対象外ブランチのためスキップします: $HEAD_REF"
+          fi
+
+      - name: チェックアウト（全タグ取得）
+        if: steps.check.outputs.target == 'yes'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 次のバージョン番号を採番（既存 v4A<n> の最大 + 1）
+        if: steps.check.outputs.target == 'yes'
+        id: version
+        run: |
+          git fetch --tags --force origin
+          # 既存 v4A<n> タグから番号だけを取り出し最大値を求める
+          MAX=$(git tag -l 'v4A*' \
+                | grep -E '^v4A[0-9]+$' \
+                | sed -E 's/^v4A0*//' \
+                | sed 's/^$/0/' \
+                | sort -n | tail -1)
+          [ -z "$MAX" ] && MAX=0
+          NEXT=$((MAX + 1))
+          # 2 桁ゼロ埋め（100 以上は自然に 3 桁へ = v4A100 対応）
+          VERSION=$(printf 'v4A%02d' "$NEXT")
+          echo "既存最大番号: $MAX → 新バージョン: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: タグと Release を作成
+        if: steps.check.outputs.target == 'yes'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # 念のため二重作成ガード（並行マージ・再実行時）
+          if git ls-remote --tags origin "refs/tags/$VERSION" | grep -q "$VERSION"; then
+            echo "::error::タグ $VERSION は既に存在します。手動確認してください（並行マージの可能性）。"
+            exit 1
+          fi
+
+          # 軽量タグをマージコミットに打って push
+          git tag "$VERSION" "$MERGE_SHA"
+          git push origin "$VERSION"
+          echo "タグ $VERSION を $MERGE_SHA に作成・push しました。"
+
+          # GitHub Release を作成（既存作業と同じ文面）
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --notes "$HEAD_REF を main へ統合したコミットに対応するバージョン $VERSION。" \
+            --verify-tag
+          echo "Release $VERSION を作成しました。"
