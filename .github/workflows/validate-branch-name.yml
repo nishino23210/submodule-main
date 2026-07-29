@@ -1,0 +1,73 @@
+# =============================================================================
+# validate-branch-name.yml — PR ブランチ名 検証・警告
+#
+# 目的:
+#   「リリースするつもりだったのに、ブランチ名の形式ミスで auto-release の
+#     対象外と判定され、タグ・Release が無言で付かない」事故を防ぐ。
+#   ただし開発用・例外対応の PR は止めたくないので、マージはブロックしない
+#   （警告コメントのみ）。
+#
+# 仕組みの前提:
+#   auto-release.yml は head ブランチ名が正規形 `v4[A-Z][0-9]+` を「含む」か
+#   どうかでリリース対象を判定する（番号の値自体は採番で上書きするため不問）。
+#   したがって重要なのは「v4 + 系列文字 + 数字」の形になっているか、の一点。
+#
+# 動作:
+#   main 向けの PR が作成されたとき、head ブランチ名を判定する。
+#     (a) 正規形 v4[A-Z][0-9]+ を含む（例 feature/v4A43, hotfix/v4E05）
+#           → リリース対象。正常。何もしない（無言）。
+#     (b) 「バージョンブランチっぽい」＝ v4 を含むが (a) の正規形でない
+#         （例 v4a43 小文字 / v4A 数字なし / v4-A-43）
+#           → リリース対象外になってしまう。PR にコメントで警告（ブロックしない）。
+#     (c) v4 を含まない通常の開発ブランチ（ci/**, feature/add-xxx 等）
+#           → 対象外で問題なし。何もしない（無言・素通し）。
+#
+#   ※ マージはどのケースでもブロックしない。チェックは常に成功（緑）。
+# =============================================================================
+
+name: ブランチ名検証（PR トリガー・警告のみ）
+
+on:
+  pull_request:
+    types: [opened]
+
+permissions:
+  contents: read
+  pull-requests: write   # 警告を PR コメントとして投稿するため
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      HEAD_REF: ${{ github.head_ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # 警告コメントのテンプレート（.github/branch-name-warning.md）を使うため checkout
+      - name: チェックアウト
+        uses: actions/checkout@v4
+
+      - name: ブランチ名を判定し、必要なら警告コメント
+        run: |
+          echo "判定対象ブランチ: $HEAD_REF"
+
+          # (a) 正規形を含む → リリース対象。無言で終了
+          if echo "$HEAD_REF" | grep -qE 'v4[A-Z][0-9]+'; then
+            echo "✅ リリース対象の正規形です: $HEAD_REF"
+            exit 0
+          fi
+
+          # (c) v4 を含まない通常ブランチ → 何もしない
+          if ! echo "$HEAD_REF" | grep -qiE 'v4'; then
+            echo "リリース対象外の通常ブランチです。検証をスキップします: $HEAD_REF"
+            exit 0
+          fi
+
+          # (b) v4 を含むが正規形でない → 形式ミスの可能性。警告コメントを投稿
+          echo "::warning::バージョンブランチらしき名前ですが正規形 v4[A-Z][0-9]+ に一致しません: $HEAD_REF"
+          # テンプレートの __HEAD_REF__ を実ブランチ名に置換して本文ファイルを生成
+          #   （HEAD_REF はブランチ名なので sed の区切りに '|' を使い衝突を回避）
+          sed "s|__HEAD_REF__|${HEAD_REF}|g" .github/branch-name-warning.md > /tmp/warning-body.md
+          gh pr comment "$PR_NUMBER" --body-file /tmp/warning-body.md
+          echo "PR #$PR_NUMBER に警告コメントを投稿しました。"
+          exit 0

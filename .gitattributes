@@ -1,0 +1,3 @@
+.github/workflows/auto-release.yml text eol=lf
+.github/workflows/validate-branch-name.yml text eol=lf
+.github/branch-name-warning.md text eol=lf
