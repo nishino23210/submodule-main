@@ -1,0 +1,93 @@
+# =============================================================================
+# ai-pr-summary.yml（動確用・判定ロジックのみ版）
+#
+# 本番 Test-APP4 では、この判定ロジックの後に「AI 要約生成 + CHANGELOG コミット」
+# の実処理が続く。ここ（submodule-main）は Azure OpenAI 等の secret が無いため、
+# 4 分岐のルーティング（summarize / warn / skip）が正しいかだけを検証する。
+#
+# 分岐仕様:
+#   (a) 正規形 v4[A-Z][0-9]+ を含む      → mode=summarize（AI 要約を作成）
+#   (c) ci/ または docs/ で始まる         → mode=skip（正常終了・何もしない）
+#   (b) v4 を含むが (a) でない（誤形式）   → mode=warn（警告コメント + AI 要約は作成しない）
+#   (d) その他（feature/add-xxx 等）       → mode=summarize（AI 要約を作成）
+#
+# 判定順: (a) → (c) → (b) → (d)
+#   ※ (c) を (b) より先に見るのは、docs/v4-memo のような「v4 を含むが docs」を
+#     誤って警告しないため。
+# =============================================================================
+
+name: AI 変更要約（PR トリガー）
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    env:
+      HEAD_REF: ${{ github.head_ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # ------------------------------------------------------------------
+      # 0. ブランチ名を判定してルーティング（summarize / warn / skip）
+      # ------------------------------------------------------------------
+      - name: ブランチ名を判定（AI 要約の対象か・警告が必要か）
+        id: route
+        run: |
+          echo "判定対象ブランチ: $HEAD_REF"
+
+          # (a) 正規形 v4[A-Z][0-9]+ を含む → AI 要約を作成
+          if echo "$HEAD_REF" | grep -qE 'v4[A-Z][0-9]+'; then
+            echo "mode=summarize" >> "$GITHUB_OUTPUT"
+            echo "(a) リリース対象の正規形 → AI 要約を作成します: $HEAD_REF"
+            exit 0
+          fi
+
+          # (c) ci/ または docs/ で始まる → 何もしない（正常終了）
+          if echo "$HEAD_REF" | grep -qE '^(ci|docs)/'; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "(c) ci/ または docs/ ブランチ → AI 要約は作成しません（正常終了）: $HEAD_REF"
+            exit 0
+          fi
+
+          # (b) v4 を含むが正規形でない → 誤形式。警告し、AI 要約は作成しない
+          if echo "$HEAD_REF" | grep -qiE 'v4'; then
+            echo "mode=warn" >> "$GITHUB_OUTPUT"
+            echo "(b) 誤形式のバージョンブランチ → 警告し、AI 要約は作成しません: $HEAD_REF"
+            exit 0
+          fi
+
+          # (d) その他の通常ブランチ → AI 要約を作成
+          echo "mode=summarize" >> "$GITHUB_OUTPUT"
+          echo "(d) 通常ブランチ → AI 要約を作成します: $HEAD_REF"
+
+      # ------------------------------------------------------------------
+      # (b) 誤形式ブランチ: 警告コメントを投稿して終了
+      # ------------------------------------------------------------------
+      - name: チェックアウト（警告テンプレート取得のため）
+        if: steps.route.outputs.mode == 'warn'
+        uses: actions/checkout@v4
+
+      - name: 警告コメントを投稿（誤形式ブランチ）
+        if: steps.route.outputs.mode == 'warn'
+        run: |
+          echo "::warning::バージョンブランチらしき名前ですが正規形 v4[A-Z][0-9]+ に一致しません: $HEAD_REF"
+          sed "s|__HEAD_REF__|${HEAD_REF}|g" .github/branch-name-warning.md > /tmp/warning-body.md
+          gh pr comment "$PR_NUMBER" --body-file /tmp/warning-body.md
+          echo "PR #$PR_NUMBER に警告コメントを投稿しました。"
+
+      # ------------------------------------------------------------------
+      # (a)(d) AI 要約対象: 本番ではここに実処理が続く
+      #        （動確用のこのファイルでは、対象になったことだけを表示）
+      # ------------------------------------------------------------------
+      - name: AI 要約を作成（動確用のダミー表示）
+        if: steps.route.outputs.mode == 'summarize'
+        run: |
+          echo "✅ このブランチは AI 要約の対象です: $HEAD_REF"
+          echo "本番 Test-APP4 では、ここで PPTX→PDF 変換・AI 生成・CHANGELOG 追記が実行されます。"
